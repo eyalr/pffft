@@ -3256,12 +3256,12 @@ static int decompose(int n, int *ifac, const int *ntryh) {
   the setup, so it adds up over the passes rather than averaging out, and
   it was most of the error of the f64 transforms (complex 98304: 7.0e-16
   against an exact transform, 2.7e-16 with these twiddles).
-  0 <= m, 0 < n, and 4*m must not overflow (n <= 2^26 in FUNC_NEW_SETUP).
+  0 <= m < n, and 4*m must not overflow (n <= 2^26 in FUNC_NEW_SETUP).
 */
 static void cos_sin_2pi_ps(int m, int n, float *c, float *s) {
   int q, r, swap = 0;
   double x, cx, sx, t;
-  m %= n;
+  assert(0 <= m && m < n);
   q = (4*m) / n;               /* the angle is (q + r/n)*pi/2, 0 <= r < n */
   r = 4*m - q*n;
   if (2*r > n) {               /* pi/2*r/n = pi/2 - pi/2*(n - r)/n */
