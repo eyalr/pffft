@@ -45,7 +45,7 @@ enum {
   SHORT_PART = SHORT_FFT - SHORT_OUTPUT,
   SHORT_WINDOW = SHORT_FFT - SHORT_PART + 1,
   SHORT_MAX_OUTPUT = 2 * SHORT_WINDOW,
-  SHORT_MAX_LARGE_OUTPUT = 4 * SHORT_WINDOW,
+  SHORT_MAX_LARGE_OUTPUT = 6 * SHORT_WINDOW,
   SHORT_MIN_FFT = 65536,
   SHORT_LARGE_FFT = 262144,
   SHORT_SETUP = 128  /* private plan flag, assigned only by setup */
@@ -179,7 +179,7 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
     shortSetup->state = SHORT_FILTER_RAW;
     shortSetup->fft = pffft_new_setup(SHORT_FFT, PFFFT_REAL);
     /* When the partition spectra fit within half of the ordinary scratch
-       buffer, very large transforms can amortize up to four short windows. */
+       buffer, very large transforms can amortize up to six short windows. */
     shortSetup->maxOutput = Nfft >= SHORT_LARGE_FFT && shortLength <= (size_t)Nfft / 2
       ? SHORT_MAX_LARGE_OUTPUT : SHORT_MAX_OUTPUT;
   }

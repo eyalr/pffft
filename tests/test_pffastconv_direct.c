@@ -79,7 +79,8 @@ static int test_mixed_flush(int taps, int flags, int firstOutput) {
     const int mixed[] = {blockLen, taps+127, taps+127, taps, taps+511,
                          2*blockLen, taps+512, taps+1023, taps+1024, taps+1025, taps+1026, taps+1536,
                          taps+1539, taps+2047, taps+127};
-    const int large[] = {taps-1, taps+firstOutput-1, taps+127, taps+2051, taps+2052, taps+127};
+    const int large[] = {taps-1, taps+firstOutput-1, taps+127, taps+2051, taps+2052,
+                         taps+3077, taps+3078, taps+127};
     const int *lengths = firstOutput ? large : mixed;
     const int cases = firstOutput ? sizeof(large) / sizeof(large[0]) : sizeof(mixed) / sizeof(mixed[0]);
     for (i = 0; i <= 2 * blockLen; ++i) {
@@ -132,8 +133,8 @@ int main(void) {
   errors += test_mixed_flush(16385, 0, 0);
   errors += test_mixed_flush(16386, 0, 0);
   errors += test_mixed_flush(32768, PFFASTCONV_CORRELATION, 0);
-  errors += test_mixed_flush(96000, 0, 2052);
-  errors += test_mixed_flush(96000, 128, 2053);
+  errors += test_mixed_flush(96000, 0, 3078);
+  errors += test_mixed_flush(96000, 128, 3079);
   printf("%s\n", errors ? "FAILED" : "passed");
   return errors ? 1 : 0;
 }
