@@ -62,6 +62,11 @@ static void *new_conv(void) {
   int blockLen = 64;
   return pffastconv_new_setup(h, 8, &blockLen, 0);
 }
+static void *new_short_conv(void) {
+  static const float h[32768] = { 1 };
+  int blockLen = 128;
+  return pffastconv_new_setup(h, 32768, &blockLen, 0);
+}
 static void destroy_conv(void *s) { pffastconv_destroy_setup((PFFASTCONV_Setup *)s); }
 
 int main(void) {
@@ -69,6 +74,7 @@ int main(void) {
   errors += test("pffft_new_setup real", new_real, destroy_pffft);
   errors += test("pffft_new_setup complex", new_complex, destroy_pffft);
   errors += test("pffastconv_new_setup", new_conv, destroy_conv);
+  errors += test("pffastconv_new_setup short calls", new_short_conv, destroy_conv);
   printf("%s\n", errors ? "FAILED" : "passed");
   return errors ? 1 : 0;
 }
