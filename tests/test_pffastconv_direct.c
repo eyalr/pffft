@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 
 #define FILTER_LEN 16
 #define BLOCK_LEN 64
@@ -122,6 +123,57 @@ static int test_mixed_flush(int taps, int flags, int firstOutput) {
   return errors;
 }
 
+/* The large-block fallback uses its mutable input as work for this one
+   transform layout. Check that assumption against separate buffers on
+   every four-lane variant this machine can run, even if it normally splits. */
+static int test_work_input(void) {
+  enum { N = 262144 };
+  const size_t bytes = N * sizeof(float);
+  pffft_tuning_t tuning;
+  int variant, errors = 0;
+  float *input, *expected, *work;
+  if (pffft_simd_size() != 4)
+    return 0;
+  input = pffft_aligned_malloc(bytes);
+  expected = pffft_aligned_malloc(bytes);
+  work = pffft_aligned_malloc(bytes);
+  pffft_default_tuning(&tuning, sizeof(tuning));
+  tuning.split_max_real = bytes;
+  if (!input || !expected || !work)
+    ++errors;
+  for (variant = 0; !errors && (!variant || pffft_variant_name(variant)); ++variant) {
+    PFFFT_Setup *plan;
+    int direction;
+    tuning.variant = variant;
+    plan = pffft_new_setup_tuned(N, PFFFT_REAL, &tuning);
+    if (!plan) {
+      if (!variant)
+        ++errors;
+      continue;
+    }
+    for (direction = PFFFT_FORWARD; direction <= PFFFT_BACKWARD; ++direction) {
+      const pffft_direction_t d = (pffft_direction_t)direction;
+      uint32_t bits = 1234567;
+      int i;
+      for (i = 0; i < N; ++i) {
+        bits = bits * UINT32_C(1664525) + UINT32_C(1013904223);
+        input[i] = ((int)(bits >> 16) - 32768) * (1.0f / 32768);
+      }
+      pffft_transform(plan, input, expected, work, d);
+      pffft_transform(plan, input, work, input, d);
+      if (memcmp(expected, work, bytes)) {
+        printf("work input mismatch: variant %d, direction %d\n", variant, direction);
+        ++errors;
+      }
+    }
+    pffft_destroy_setup(plan);
+  }
+  pffft_aligned_free(work);
+  pffft_aligned_free(expected);
+  pffft_aligned_free(input);
+  return errors;
+}
+
 int main(void) {
   int errors = 0;
   errors += test(0, "no flags");
@@ -131,10 +183,12 @@ int main(void) {
   errors += test(128, "unknown flag");
   errors += test_mixed_flush(16001, 0, 0);
   errors += test_mixed_flush(16385, 0, 0);
-  errors += test_mixed_flush(16386, 0, 0);
+  errors += test_mixed_flush(16386, 256, 0);
   errors += test_mixed_flush(32768, PFFASTCONV_CORRELATION, 0);
   errors += test_mixed_flush(96000, 0, 3078);
   errors += test_mixed_flush(96000, 128, 3079);
+  errors += test_mixed_flush(96000, 256, 4609);
+  errors += test_work_input();
   printf("%s\n", errors ? "FAILED" : "passed");
   return errors ? 1 : 0;
 }

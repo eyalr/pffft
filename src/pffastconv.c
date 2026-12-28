@@ -48,7 +48,8 @@ enum {
   SHORT_MAX_LARGE_OUTPUT = 6 * SHORT_WINDOW,
   SHORT_MIN_FFT = 65536,
   SHORT_LARGE_FFT = 262144,
-  SHORT_SETUP = 128  /* private plan flag, assigned only by setup */
+  SHORT_SETUP = 128,  /* private plan flags, assigned only by setup */
+  SHORT_SETUP_WORK_INPUT = 256
 };
 
 typedef enum {
@@ -136,7 +137,8 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
 {
   PFFASTCONV_Setup * s = NULL;
   const int cplxFactor = ( (flags & PFFASTCONV_CPLX_INP_OUT) && (flags & PFFASTCONV_CPLX_SINGLE_FFT) ) ? 2 : 1;
-  const int minFftLen = 2*pffft_simd_size()*pffft_simd_size();
+  const int simdSize = pffft_simd_size();
+  const int minFftLen = 2*simdSize*simdSize;
   size_t shortLength = 0;
   int i, Nfft = 2 * pffft_next_power_of_two(filterLen -1);
 #if FASTCONV_DBG_OUT
@@ -157,7 +159,7 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   s = pffastconv_malloc(shortLength ? sizeof(short_setup_t) : sizeof(*s));
   if ( !s )
     return NULL;
-  s->flags = (flags & ~SHORT_SETUP) | (shortLength ? SHORT_SETUP : 0);
+  s->flags = (flags & ~(SHORT_SETUP | SHORT_SETUP_WORK_INPUT)) | (shortLength ? SHORT_SETUP : 0);
 
   if ( *blockLen > Nfft ) {
     Nfft = *blockLen;
@@ -173,7 +175,18 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   s->Xf = pffastconv_malloc((shortLength ? shortLength : (size_t)Nfft) * sizeof(float));
   s->Hf = pffastconv_malloc((unsigned)Nfft * sizeof(float));
   s->Mf = pffastconv_malloc((unsigned)Nfft * sizeof(float));
-  s->st = pffft_new_setup(Nfft, PFFFT_REAL);  /* with complex: we do 2 x fft() */
+  /* The unsplit 2^18 real transform with four lanes has eight radix-4
+     passes. For this private FFT use, mutable input may be the work
+     buffer: both unordered directions finish in the distinct output. */
+  if (shortLength && Nfft == (1 << 18) && simdSize == 4) {
+    pffft_tuning_t tuning;
+    pffft_default_tuning(&tuning, sizeof(tuning));
+    s->st = pffft_new_setup_tuned(Nfft, PFFFT_REAL, &tuning);
+    if (tuning.split_max_real >= (size_t)Nfft * sizeof(float))
+      s->flags |= SHORT_SETUP_WORK_INPUT;
+  } else {
+    s->st = pffft_new_setup(Nfft, PFFFT_REAL);  /* with complex: we do 2 x fft() */
+  }
   if (shortLength) {
     short_setup_t *shortSetup = (short_setup_t *)s;
     shortSetup->state = SHORT_FILTER_RAW;
@@ -416,6 +429,9 @@ static int apply_short_setup(short_setup_t *shortSetup,
 
   /* The short partitions occupy Xf. Full blocks use Xt and Mf for both
      transforms, copying the input only if it needs padding or alignment. */
+  const int workInput = s->flags & SHORT_SETUP_WORK_INPUT;
+  float *forward = workInput ? s->Mf : s->Xt;
+  float *inverse = workInput ? s->Xt : s->Mf;
   const int maxOff = inputLen - (applyFlush ? filterLen : Nfft) + 1;
   for (offset = 0; offset < maxOff; offset += count) {
     const int length = inputLen - offset < Nfft ? inputLen - offset : Nfft;
@@ -427,10 +443,10 @@ static int apply_short_setup(short_setup_t *shortSetup,
         memset(s->Xt + length, 0, (size_t)(Nfft - length) * sizeof(float));
       time = s->Xt;
     }
-    pffft_transform(s->st, time, s->Xt, s->Mf, PFFFT_FORWARD);
-    pffft_zconvolve(s->st, s->Xt, s->Hf, s->Mf);
-    pffft_transform(s->st, s->Mf, s->Mf, s->Xt, PFFFT_BACKWARD);
-    memcpy(output + offset, s->Mf, (size_t)count * sizeof(float));
+    pffft_transform(s->st, time, forward, inverse, PFFFT_FORWARD);
+    pffft_zconvolve(s->st, forward, s->Hf, s->Mf);
+    pffft_transform(s->st, s->Mf, inverse, forward, PFFFT_BACKWARD);
+    memcpy(output + offset, inverse, (size_t)count * sizeof(float));
   }
   return offset;
 }
