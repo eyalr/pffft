@@ -107,6 +107,15 @@ if (PFFFT_USE_TYPE_FLOAT)
   target_link_libraries(test_pffastconv_direct PFFASTCONV ${ASANLIB} ${MATHLIB})
 endif()
 
+if (PFFFT_BUILD_PARTITIONED_CONV)
+  add_executable(test_pffastconv_partitioned test_pffastconv_partitioned.c)
+  if (PFFFT_USE_DEBUG_ASAN)
+    target_compile_options(test_pffastconv_partitioned PRIVATE "-fsanitize=address")
+  endif()
+  target_link_libraries(test_pffastconv_partitioned PFFASTCONV_PARTITIONED)
+  add_test(NAME test_pffastconv_partitioned COMMAND test_pffastconv_partitioned)
+endif()
+
 ######################################################
 
 # compiles the library's sources itself, with malloc and free replaced
@@ -115,6 +124,11 @@ if (PFFFT_USE_TYPE_FLOAT)
   target_compile_definitions(test_alloc_fail PRIVATE _USE_MATH_DEFINES PFFFT_STATIC_DEFINE PFFASTCONV_STATIC_DEFINE)
   target_include_directories(test_alloc_fail PRIVATE ${PFFFT_SOURCE_DIR}/src ${PFFFT_SOURCE_DIR}/include/pffft)
   target_link_libraries(test_alloc_fail ${ASANLIB} ${MATHLIB})
+  if (PFFFT_BUILD_PARTITIONED_CONV)
+    target_compile_definitions(test_alloc_fail PRIVATE PFFFT_TEST_PARTITIONED
+      PFFASTCONV_PARTITIONED_STATIC_DEFINE)
+    target_include_directories(test_alloc_fail PRIVATE ${PFFFT_SOURCE_DIR}/include)
+  endif()
 endif()
 
 # pffft compiled together with callers whose buffers are members of their

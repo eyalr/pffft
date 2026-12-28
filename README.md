@@ -145,6 +145,36 @@ and `PFFFT_USE_SCALAR_VECT` are off).
 The PFFASTCONV API is also very simple, just make sure that you read the comments
 in `include/pffft/pffastconv.h`.
 
+### Streaming partitioned FIR
+
+For long, fixed impulse responses processed in short audio callbacks, build
+with `-DPFFFT_BUILD_PARTITIONED_CONV=ON` and link
+`PFFFT::PFFASTCONV_PARTITIONED`. The API is in
+`<pffft/pffastconv_partitioned.h>`; to install this target, also set
+`-DINSTALL_PFFASTCONV=ON`. The legacy PFFASTCONV target and its API stay
+independent of the optional target.
+
+Create a setup with the filter and a fixed power-of-two callback size.
+`pffastconv_partitioned_process()` produces one output block for each input
+block, with no buffering delay beyond the callback. It needs no external
+history or SIMD alignment and accepts in-place buffers.
+`pffastconv_partitioned_flush()` accepts an optional final short block,
+then emits the FIR tail on successive calls with no input. Use the returned
+count to consume the last partial output block. For an input of length
+`L` and filter of length `M`, a nonempty stream has exactly `L + M - 1`
+output samples. Reset discards buffered history and pending output while
+retaining the filter. Processing, flushing, and reset do not allocate.
+
+Filters spanning up to 24 callback blocks use uniform partitions. For longer
+filters, the first eight partitions use the callback hop and a second tier
+uses eight times that hop. The head supplies the beginning of the current
+block while the delayed tier supplies a contribution computed on the
+preceding large hop. The larger tier runs once per eight callbacks, so it
+reduces sustained work on long filters but its CPU cost is periodic.
+Measure callback peaks on the target system. For offline buffers where
+callback latency is immaterial, the existing PFFASTCONV bulk API is also
+available.
+
 
 ## CMake
 
