@@ -4659,32 +4659,29 @@ static NEVER_INLINE(void) setup_long_path(SETUP_STRUCT *s, size_t level_sweeps_m
   s->thr_lv.compose = 0;
   s->long_path = s->split || s->top_il;
 }
-
+#if defined(PFFFT_DISPATCH) && SIMD_SZ == 4 && !defined(PFFFT_PRECISION_DOUBLE)
+static void real_first_octant_twiddles(int n, int count, float *e);
+#endif
 static SETUP_STRUCT *new_setup(int N, pffft_transform_t transform, const pffft_tuning_t *t) {
   SETUP_STRUCT *s = 0;
   int k, m;
   size_t array_bytes;
-  /* validate N for negative values or potential int overflow */
   if (N < 0) {
     return s;
   }
-  if (N > (1<<26)) {
-    /* higher values of N will make you enter in the integer overflow world... */
+  if (N > (1<<26)) {  /* avoid overflow in the index calculations */
     assert(0);
     return s;
   }
-  /* unfortunately, the fft size must be a multiple of 16 for complex FFTs
-     and 32 for real FFTs -- a lot of stuff would need to be rewritten to
-     handle other cases (or maybe just switch to a scalar fft, I don't know..) */
+  /* The passes require these multiples of SIMD_SZ squared. */
   if (transform == PFFFT_REAL)    { if ((N%(2*SIMD_SZ*SIMD_SZ)) || N<=0) return s; }
   if (transform == PFFFT_COMPLEX) { if ((N%(  SIMD_SZ*SIMD_SZ)) || N<=0) return s; }
 #if SIMD_SZ == 8 /* the eight-lane copy has complex transforms only */
   if (transform == PFFFT_REAL) return s;
 #endif
 #ifdef PF_TWIN
-  /* complex transforms whose length is a multiple of 64 (8*8), of arrays up
-     to eight_lanes_max_complex bytes and not split: the eight-lane copy, if
-     its passes take the length */
+  /* The eight-lane copy takes compatible complex transforms up to
+     eight_lanes_max_complex bytes, provided they do not split. */
   if (transform == PFFFT_COMPLEX && N % 64 == 0) {
     size_t bytes = 2*(size_t)N*sizeof(float);
     if (bytes <= t->eight_lanes_max_complex && bytes <= t->split_max_complex) {
@@ -4698,7 +4695,6 @@ static SETUP_STRUCT *new_setup(int N, pffft_transform_t transform, const pffft_t
 #ifdef PF_LANES_FIELD
   s->lanes = SIMD_SZ;
 #endif
-  /* assert((N % 32) == 0); */
   s->N = N;
   s->transform = transform;
   /* nb of complex simd vectors */
@@ -4707,7 +4703,11 @@ static SETUP_STRUCT *new_setup(int N, pffft_transform_t transform, const pffft_t
   if (!s->data) { free(s); return 0; }
   s->e = (float*)s->data;
   s->twiddle = (float*)(s->data + (2*s->Ncvec*(SIMD_SZ-1))/SIMD_SZ);
-
+#if defined(PFFFT_DISPATCH) && SIMD_SZ == 4 && !defined(PFFFT_PRECISION_DOUBLE)
+  if (transform == PFFFT_REAL)
+    real_first_octant_twiddles(N, s->Ncvec, s->e);
+  else
+#endif
   for (k=0; k < s->Ncvec; ++k) {
     int i = k/SIMD_SZ;
     int j = k%SIMD_SZ;
@@ -6354,4 +6354,44 @@ void FUNC_TRANSFORM_ORDERED(const SETUP_STRUCT *setup, const float *input, float
    (not in the eight-lane copy, which has its own SIMD_SZ) */
 #ifndef PFFFT_EIGHT_LANES
 #include "pffft_validate_simd_impl.h"
+#endif
+
+/* Keep the single-backend builds' kernel layout unchanged. */
+#if defined(PFFFT_DISPATCH) && SIMD_SZ == 4 && !defined(PFFFT_PRECISION_DOUBLE)
+static int octant_twiddle_index(int k) {
+  return (k / SIMD_SZ) * (SIMD_SZ - 1) * (2 * SIMD_SZ) + k % SIMD_SZ;
+}
+
+static NEVER_INLINE(void) real_first_octant_twiddles(int n, int count, float *e) {
+  float edge_cos, edge_sin;
+  int k, harmonic;
+  /* The first harmonic spans the first octant. Reuse it for the other
+     harmonics while their angles are still in the first quadrant. */
+  cos_sin_2pi_ps(count, n, &edge_cos, &edge_sin);
+  for (k = 0; k < count; ++k) {
+    const int dst = octant_twiddle_index(k);
+    cos_sin_2pi_ps(k, n, &e[dst], &e[dst + SIMD_SZ]);
+    e[dst + SIMD_SZ] = -e[dst + SIMD_SZ];
+  }
+  for (harmonic = 2; harmonic <= 3; ++harmonic) {
+    for (k = 0; k < count; ++k) {
+      const int dst = octant_twiddle_index(k) + 2 * SIMD_SZ * (harmonic - 1);
+      const int angle = harmonic * k;
+      if (angle < count) {
+        const int src = octant_twiddle_index(angle);
+        e[dst] = e[src];
+        e[dst + SIMD_SZ] = e[src + SIMD_SZ];
+      } else if (angle < 2 * count) {
+        const int src = octant_twiddle_index(2 * count - angle);
+        e[dst] = angle == count ? edge_cos : -e[src + SIMD_SZ];
+        e[dst + SIMD_SZ] = angle == count ? -edge_sin : -e[src];
+      } else {
+        /* Beyond pi/2, negate the cosine before rounding it to float.
+           Negating an already rounded value can change directed rounding. */
+        cos_sin_2pi_ps(angle, n, &e[dst], &e[dst + SIMD_SZ]);
+        e[dst + SIMD_SZ] = -e[dst + SIMD_SZ];
+      }
+    }
+  }
+}
 #endif
