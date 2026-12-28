@@ -45,7 +45,7 @@ enum {
   SHORT_PART = SHORT_FFT - SHORT_OUTPUT,
   SHORT_WINDOW = SHORT_FFT - SHORT_PART + 1,
   SHORT_MAX_OUTPUT = 2 * SHORT_WINDOW,
-  SHORT_MAX_LARGE_OUTPUT = 6 * SHORT_WINDOW,
+  SHORT_MAX_LARGE_OUTPUT = 9 * SHORT_OUTPUT,
   SHORT_MIN_FFT = 65536,
   SHORT_LARGE_FFT = 262144,
   SHORT_SETUP = 128,  /* private plan flags, assigned only by setup */
@@ -95,11 +95,12 @@ static void stage_short_filter(short_setup_t *shortSetup)
   shortSetup->state = SHORT_FILTER_STAGED;
 }
 
-static void apply_short(short_setup_t *shortSetup, const float *input, float *output, int count)
+static void apply_short(short_setup_t *shortSetup, const float *input, float *output,
+                        int count, float *cache, int reuse)
 {
   PFFASTCONV_Setup *s = &shortSetup->base;
   float *spectrum = s->Xf;
-  float *frequency = s->Mf;
+  float *frequency = cache ? cache : s->Mf;
   float *sum = s->Mf + SHORT_FFT;
   int offset;
   if (shortSetup->state == SHORT_FILTER_STAGED) {
@@ -117,18 +118,24 @@ static void apply_short(short_setup_t *shortSetup, const float *input, float *ou
      products before taking the inverse computes the sum of those outputs. */
   for (offset = 0; offset < s->filterLen; offset += SHORT_PART) {
     const int left = s->filterLen - offset;
-    const int length = (left < SHORT_PART ? left : SHORT_PART) + count - 1;
-    memcpy(s->Xt, input + offset, (size_t)length * sizeof(float));
-    memset(s->Xt + length, 0, (SHORT_FFT - length) * sizeof(float));
-    pffft_transform(shortSetup->fft, s->Xt, frequency, s->Xt + SHORT_FFT, PFFFT_FORWARD);
+    /* The previous window's next partition must have been full. A short
+       final partition has different zero padding and needs its own FFT. */
+    if (!reuse || left < 2 * SHORT_PART) {
+      const int length = (left < SHORT_PART ? left : SHORT_PART) + count - 1;
+      memcpy(s->Xt, input + offset, (size_t)length * sizeof(float));
+      memset(s->Xt + length, 0, (SHORT_FFT - length) * sizeof(float));
+      pffft_transform(shortSetup->fft, s->Xt, frequency, s->Xt + SHORT_FFT, PFFFT_FORWARD);
+    }
     if (offset)
       pffft_zconvolve_accumulate(shortSetup->fft, frequency, spectrum, sum, 1.0f);
     else
       pffft_zconvolve(shortSetup->fft, frequency, spectrum, sum);
     spectrum += SHORT_FFT;
+    if (cache)
+      frequency += SHORT_FFT;
   }
-  pffft_transform(shortSetup->fft, sum, frequency, s->Xt, PFFFT_BACKWARD);
-  memcpy(output, frequency, (size_t)count * sizeof(float));
+  pffft_transform(shortSetup->fft, sum, s->Mf, s->Xt, PFFFT_BACKWARD);
+  memcpy(output, s->Mf, (size_t)count * sizeof(float));
 }
 
 
@@ -191,8 +198,8 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
     short_setup_t *shortSetup = (short_setup_t *)s;
     shortSetup->state = SHORT_FILTER_RAW;
     shortSetup->fft = pffft_new_setup(SHORT_FFT, PFFFT_REAL);
-    /* When the partition spectra fit within half of the ordinary scratch
-       buffer, very large transforms can amortize up to six short windows. */
+    /* Reserve at most half of Mf for a window's input spectra, leaving
+       room for the shifts, the sum and the inverse transform. */
     shortSetup->maxOutput = Nfft >= SHORT_LARGE_FFT && shortLength <= (size_t)Nfft / 2
       ? SHORT_MAX_LARGE_OUTPUT : SHORT_MAX_OUTPUT;
   }
@@ -418,11 +425,30 @@ static int apply_short_setup(short_setup_t *shortSetup,
 
   if (applyFlush && inputLen - filterLen < shortSetup->maxOutput) {
     const int total = inputLen - filterLen + 1;
+    if (total > (SHORT_PART / SHORT_OUTPUT) * SHORT_WINDOW) {
+      int start;
+      /* A partition spans three 512-output windows. Process every third
+         window together. Moving ahead one partition shifts the cached
+         input spectra by one, so only the end needs new transforms.
+         A shorter final window uses a prefix of the same valid outputs. */
+      for (start = 0; start < SHORT_PART; start += SHORT_OUTPUT) {
+        float *cache = s->Mf + 2 * SHORT_FFT;
+        for (offset = start; offset < total; offset += SHORT_PART) {
+          count = total - offset;
+          if (count > SHORT_OUTPUT)
+            count = SHORT_OUTPUT;
+          apply_short(shortSetup, input + offset, output + offset,
+                      count, cache, offset != start);
+          cache += SHORT_FFT;
+        }
+      }
+      return total;
+    }
     for (offset = 0; offset < total; offset += count) {
       count = total - offset;
       if (count > SHORT_WINDOW)
         count = SHORT_WINDOW;
-      apply_short(shortSetup, input + offset, output + offset, count);
+      apply_short(shortSetup, input + offset, output + offset, count, NULL, 0);
     }
     return total;
   }
