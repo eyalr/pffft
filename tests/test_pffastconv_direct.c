@@ -11,12 +11,12 @@
 #define FILTER_LEN 16
 #define BLOCK_LEN 64
 
-static int test(int flags, const char *name) {
+static int test_block(int flags, const char *name, int shift) {
   const int channels = (flags & PFFASTCONV_CPLX_INP_OUT) ? 2 : 1;
   float h[FILTER_LEN];
   int blockLen = BLOCK_LEN, numOut, i, k, errors = 0;
   PFFASTCONV_Setup *s;
-  float *x, *y;
+  float *input, *x, *y;
 
   for (k = 0; k < FILTER_LEN; ++k)
     h[k] = (float)(k % 3) - 0.75f;
@@ -26,12 +26,26 @@ static int test(int flags, const char *name) {
     return 1;
   }
   /* DIRECT_INP: aligned input of blockLen samples; DIRECT_OUT: aligned output of as many */
-  x = (float *)pffastconv_malloc(channels * blockLen * sizeof(float));
-  y = (float *)pffastconv_malloc(channels * blockLen * sizeof(float));
+  input = pffastconv_malloc((channels * blockLen + shift) * sizeof(float));
+  y = pffastconv_malloc(channels * blockLen * sizeof(float));
+  if (!input || !y) {
+    pffastconv_free(input);
+    pffastconv_free(y);
+    pffastconv_destroy_setup(s);
+    return 1;
+  }
+  x = input + shift;
   for (i = 0; i < channels * blockLen; ++i)
     x[i] = (float)((i * 7) % 11) - 5.f;
 
+  /* With no direct output, only the valid prefix may be written. */
+  y[channels * (blockLen - FILTER_LEN + 1)] = 12345.f;
   numOut = pffastconv_apply(s, x, blockLen, y, 1);
+  if (!(flags & PFFASTCONV_DIRECT_OUT) &&
+      y[channels * (blockLen - FILTER_LEN + 1)] != 12345.f) {
+    printf("%s: write past valid output\n", name);
+    ++errors;
+  }
   if (numOut != blockLen - FILTER_LEN + 1) {
     printf("%s: %d outputs, expected %d\n", name, numOut, blockLen - FILTER_LEN + 1);
     ++errors;
@@ -47,8 +61,15 @@ static int test(int flags, const char *name) {
     }
   }
   pffastconv_free(y);
-  pffastconv_free(x);
+  pffastconv_free(input);
   pffastconv_destroy_setup(s);
+  return errors;
+}
+
+static int test(int flags, const char *name) {
+  int errors = test_block(flags, name, 0);
+  if (!(flags & PFFASTCONV_DIRECT_INP))
+    errors += test_block(flags, name, 1);
   return errors;
 }
 
