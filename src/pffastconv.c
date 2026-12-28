@@ -99,13 +99,22 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   s->Nfft = Nfft;  /* FFT/block length */
   s->flags = flags;
 
-  memset( s->Xt, 0, (unsigned)Nfft * sizeof(float) );
-  if ( flags & PFFASTCONV_CORRELATION ) {
-    for ( i = 0; i < filterLen; ++i )
-      s->Xt[ ( Nfft - cplxFactor * i ) & (Nfft -1) ] = filterCoeffs[ i ];
+  if ( cplxFactor == 1 && !(flags & PFFASTCONV_CORRELATION) && filterLen > 0 ) {
+    /* Reversal followed by circular placement puts the first filterLen - 1
+       coefficients in order at the end of the buffer. */
+    s->Xt[0] = filterCoeffs[filterLen - 1];
+    memset(s->Xt + 1, 0, (unsigned)(Nfft - filterLen) * sizeof(float));
+    memcpy(s->Xt + (Nfft - filterLen + 1), filterCoeffs,
+           (unsigned)(filterLen - 1) * sizeof(float));
   } else {
-    for ( i = 0; i < filterLen; ++i )
-      s->Xt[ ( Nfft - cplxFactor * i ) & (Nfft -1) ] = filterCoeffs[ filterLen - 1 - i ];
+    memset(s->Xt, 0, (unsigned)Nfft * sizeof(float));
+    if ( flags & PFFASTCONV_CORRELATION ) {
+      for ( i = 0; i < filterLen; ++i )
+        s->Xt[ ( Nfft - cplxFactor * i ) & (Nfft -1) ] = filterCoeffs[ i ];
+    } else {
+      for ( i = 0; i < filterLen; ++i )
+        s->Xt[ ( Nfft - cplxFactor * i ) & (Nfft -1) ] = filterCoeffs[ filterLen - 1 - i ];
+    }
   }
 
   pffft_transform(s->st, s->Xt, s->Hf, /* tmp = */ s->Mf, PFFFT_FORWARD);
