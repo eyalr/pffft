@@ -55,7 +55,7 @@ static float coefficient(int index) {
   return ((int)(bits >> 16) - 32768) * (1.0f / (32768 * 8192));
 }
 
-static int test_mixed_flush(int taps, int flags) {
+static int test_mixed_flush(int taps, int flags, int firstOutput) {
   int blockLen = 128, i, k, errors = 0;
   PFFASTCONV_Setup *s = NULL;
   float *h = pffastconv_malloc((size_t)taps * sizeof(float));
@@ -76,19 +76,22 @@ static int test_mixed_flush(int taps, int flags) {
     printf("mixed flush: setup or allocation failed\n");
     ++errors;
   } else {
-    const int lengths[] = {blockLen, taps+127, taps+127, taps, taps+511,
-                           2*blockLen, taps+512, taps+1023, taps+1024, taps+1025, taps+1026, taps+1536,
-                           taps+1539, taps+2047, taps+127};
+    const int mixed[] = {blockLen, taps+127, taps+127, taps, taps+511,
+                         2*blockLen, taps+512, taps+1023, taps+1024, taps+1025, taps+1026, taps+1536,
+                         taps+1539, taps+2047, taps+127};
+    const int large[] = {taps-1, taps+firstOutput-1, taps+127, taps+2051, taps+2052, taps+127};
+    const int *lengths = firstOutput ? large : mixed;
+    const int cases = firstOutput ? sizeof(large) / sizeof(large[0]) : sizeof(mixed) / sizeof(mixed[0]);
     for (i = 0; i <= 2 * blockLen; ++i) {
       bits = bits * UINT32_C(1664525) + UINT32_C(1013904223);
       x[i] = ((int)(bits >> 16) - 32768) * (1.0f / 32768);
     }
-    for (k = 0; k < (int)(sizeof(lengths) / sizeof(lengths[0])); ++k) {
+    for (k = 0; k < cases; ++k) {
       const float *input = x + (k % 2);
       float *output = y + 1;
-      const int flush = k >= 2;
+      const int flush = firstOutput || k >= 2;
       const int expected = flush ? lengths[k]-taps+1 : k == 0 ? blockLen-taps+1 : 0;
-      const int stride = expected > 512 ? expected / 31 : 1;
+      const int stride = expected > 512 || (firstOutput && expected > 31) ? expected / 31 : 1;
       output[expected] = 17.0f;
       if (pffastconv_apply(s, input, lengths[k], output, flush) != expected ||
           output[expected] != 17.0f) {
@@ -124,10 +127,13 @@ int main(void) {
   errors += test(PFFASTCONV_DIRECT_INP, "DIRECT_INP");
   errors += test(PFFASTCONV_DIRECT_OUT, "DIRECT_OUT");
   errors += test(PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT, "DIRECT_INP|DIRECT_OUT");
-  errors += test_mixed_flush(16001, 0);
-  errors += test_mixed_flush(16385, 0);
-  errors += test_mixed_flush(16386, 0);
-  errors += test_mixed_flush(32768, PFFASTCONV_CORRELATION);
+  errors += test(128, "unknown flag");
+  errors += test_mixed_flush(16001, 0, 0);
+  errors += test_mixed_flush(16385, 0, 0);
+  errors += test_mixed_flush(16386, 0, 0);
+  errors += test_mixed_flush(32768, PFFASTCONV_CORRELATION, 0);
+  errors += test_mixed_flush(96000, 0, 2052);
+  errors += test_mixed_flush(96000, 128, 2053);
   printf("%s\n", errors ? "FAILED" : "passed");
   return errors ? 1 : 0;
 }

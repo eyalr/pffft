@@ -39,15 +39,16 @@ int pffastconv_simd_size()
   return pffft_simd_size();
 }
 
-
-
 enum {
   SHORT_FFT = 2048,
   SHORT_OUTPUT = 512,
   SHORT_PART = SHORT_FFT - SHORT_OUTPUT,
   SHORT_WINDOW = SHORT_FFT - SHORT_PART + 1,
   SHORT_MAX_OUTPUT = 2 * SHORT_WINDOW,
-  SHORT_MIN_FFT = 65536
+  SHORT_MAX_LARGE_OUTPUT = 4 * SHORT_WINDOW,
+  SHORT_MIN_FFT = 65536,
+  SHORT_LARGE_FFT = 262144,
+  SHORT_SETUP = 128  /* private plan flag, assigned only by setup */
 };
 
 typedef enum {
@@ -63,15 +64,21 @@ struct PFFASTCONV_Setup
   float * Hf;      /* filterCoeffs == H in freq domain */
   float * Mf;      /* input * filterCoeffs in freq domain */
   PFFFT_Setup *st;
-  PFFFT_Setup *shortPlan;
   int filterLen;   /* convolution length */
   int Nfft;        /* FFT/block length */
   int flags;
-  short_filter_state_t shortState;
 };
 
-static void stage_short_filter(PFFASTCONV_Setup *s)
+typedef struct {
+  PFFASTCONV_Setup base;
+  PFFFT_Setup *fft;
+  short_filter_state_t state;
+  int maxOutput;
+} short_setup_t;
+
+static void stage_short_filter(short_setup_t *shortSetup)
 {
+  PFFASTCONV_Setup *s = &shortSetup->base;
   int offset;
   float *part = s->Xf;
   /* Save each segment of the circular filter before its time buffer is
@@ -84,25 +91,26 @@ static void stage_short_filter(PFFASTCONV_Setup *s)
     memcpy(part + (SHORT_FFT - taps + 1), s->Xt + (s->Nfft - offset - taps + 1),
            (size_t)(taps - 1) * sizeof(float));
   }
-  s->shortState = SHORT_FILTER_STAGED;
+  shortSetup->state = SHORT_FILTER_STAGED;
 }
 
-static void apply_short(PFFASTCONV_Setup *s, const float *input, float *output, int count)
+static void apply_short(short_setup_t *shortSetup, const float *input, float *output, int count)
 {
+  PFFASTCONV_Setup *s = &shortSetup->base;
   float *spectrum = s->Xf;
   float *frequency = s->Mf;
   float *sum = s->Mf + SHORT_FFT;
   int offset;
-  if (s->shortState == SHORT_FILTER_STAGED) {
+  if (shortSetup->state == SHORT_FILTER_STAGED) {
     float *partSpectrum = spectrum;
     for (offset = 0; offset < s->filterLen; offset += SHORT_PART) {
       int i;
-      pffft_transform(s->shortPlan, partSpectrum, partSpectrum, s->Xt, PFFFT_FORWARD);
+      pffft_transform(shortSetup->fft, partSpectrum, partSpectrum, s->Xt, PFFFT_FORWARD);
       for (i = 0; i < SHORT_FFT; ++i)
         partSpectrum[i] *= 1.0f / SHORT_FFT;
       partSpectrum += SHORT_FFT;
     }
-    s->shortState = SHORT_FILTER_READY;
+    shortSetup->state = SHORT_FILTER_READY;
   }
   /* Each of these windows supplies the same output indices. Adding the
      products before taking the inverse computes the sum of those outputs. */
@@ -111,14 +119,14 @@ static void apply_short(PFFASTCONV_Setup *s, const float *input, float *output, 
     const int length = (left < SHORT_PART ? left : SHORT_PART) + count - 1;
     memcpy(s->Xt, input + offset, (size_t)length * sizeof(float));
     memset(s->Xt + length, 0, (SHORT_FFT - length) * sizeof(float));
-    pffft_transform(s->shortPlan, s->Xt, frequency, s->Xt + SHORT_FFT, PFFFT_FORWARD);
+    pffft_transform(shortSetup->fft, s->Xt, frequency, s->Xt + SHORT_FFT, PFFFT_FORWARD);
     if (offset)
-      pffft_zconvolve_accumulate(s->shortPlan, frequency, spectrum, sum, 1.0f);
+      pffft_zconvolve_accumulate(shortSetup->fft, frequency, spectrum, sum, 1.0f);
     else
-      pffft_zconvolve(s->shortPlan, frequency, spectrum, sum);
+      pffft_zconvolve(shortSetup->fft, frequency, spectrum, sum);
     spectrum += SHORT_FFT;
   }
-  pffft_transform(s->shortPlan, sum, frequency, s->Xt, PFFFT_BACKWARD);
+  pffft_transform(shortSetup->fft, sum, frequency, s->Xt, PFFFT_BACKWARD);
   memcpy(output, frequency, (size_t)count * sizeof(float));
 }
 
@@ -129,7 +137,7 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   PFFASTCONV_Setup * s = NULL;
   const int cplxFactor = ( (flags & PFFASTCONV_CPLX_INP_OUT) && (flags & PFFASTCONV_CPLX_SINGLE_FFT) ) ? 2 : 1;
   const int minFftLen = 2*pffft_simd_size()*pffft_simd_size();
-  int useShort;
+  size_t shortLength = 0;
   int i, Nfft = 2 * pffft_next_power_of_two(filterLen -1);
 #if FASTCONV_DBG_OUT
   const int iOldBlkLen = *blockLen;
@@ -143,12 +151,13 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
 
   /* Smaller transforms give less room to amortize the short plan and
      the extra copying of in-place FFTs when falling back to a full block. */
-  useShort = Nfft >= SHORT_MIN_FFT && *blockLen > 0 && *blockLen <= SHORT_OUTPUT &&
-    !(flags & (PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT));
-  s = pffastconv_malloc( sizeof(struct PFFASTCONV_Setup) );
+  if (Nfft >= SHORT_MIN_FFT && *blockLen > 0 && *blockLen <= SHORT_OUTPUT &&
+      !(flags & (PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT)))
+    shortLength = ((size_t)(filterLen - 1) / SHORT_PART + 1) * SHORT_FFT;
+  s = pffastconv_malloc(shortLength ? sizeof(short_setup_t) : sizeof(*s));
   if ( !s )
     return NULL;
-  s->shortState = SHORT_FILTER_RAW;
+  s->flags = (flags & ~SHORT_SETUP) | (shortLength ? SHORT_SETUP : 0);
 
   if ( *blockLen > Nfft ) {
     Nfft = *blockLen;
@@ -161,13 +170,21 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   /* also with PFFASTCONV_DIRECT_INP: the filter is staged in it here, and the
      inverse transforms use it as scratch */
   s->Xt = pffastconv_malloc((unsigned)Nfft * sizeof(float));
-  s->Xf = pffastconv_malloc((useShort ? ((size_t)(filterLen-1) / SHORT_PART + 1) *
-                                      SHORT_FFT : (size_t)Nfft) * sizeof(float));
+  s->Xf = pffastconv_malloc((shortLength ? shortLength : (size_t)Nfft) * sizeof(float));
   s->Hf = pffastconv_malloc((unsigned)Nfft * sizeof(float));
   s->Mf = pffastconv_malloc((unsigned)Nfft * sizeof(float));
   s->st = pffft_new_setup(Nfft, PFFFT_REAL);  /* with complex: we do 2 x fft() */
-  s->shortPlan = useShort ? pffft_new_setup(SHORT_FFT, PFFFT_REAL) : NULL;
-  if ( !s->Xt || !s->Xf || !s->Hf || !s->Mf || !s->st || (useShort && !s->shortPlan) ) {
+  if (shortLength) {
+    short_setup_t *shortSetup = (short_setup_t *)s;
+    shortSetup->state = SHORT_FILTER_RAW;
+    shortSetup->fft = pffft_new_setup(SHORT_FFT, PFFFT_REAL);
+    /* When the partition spectra fit within half of the ordinary scratch
+       buffer, very large transforms can amortize up to four short windows. */
+    shortSetup->maxOutput = Nfft >= SHORT_LARGE_FFT && shortLength <= (size_t)Nfft / 2
+      ? SHORT_MAX_LARGE_OUTPUT : SHORT_MAX_OUTPUT;
+  }
+  if ( !s->Xt || !s->Xf || !s->Hf || !s->Mf || !s->st ||
+       (shortLength && !((short_setup_t *)s)->fft) ) {
     pffastconv_destroy_setup( s );
     return NULL;
   }
@@ -175,7 +192,6 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   if ( cplxFactor == 2 )
     s->filterLen = 2 * filterLen - 1;
   s->Nfft = Nfft;  /* FFT/block length */
-  s->flags = flags;
 
   if ( cplxFactor == 1 && !(flags & PFFASTCONV_CORRELATION) && filterLen > 0 ) {
     /* Reversal followed by circular placement puts the first filterLen - 1
@@ -221,8 +237,8 @@ void pffastconv_destroy_setup( PFFASTCONV_Setup * s )
 {
   if (!s)
     return;
-  if (s->shortPlan)
-    pffft_destroy_setup(s->shortPlan);
+  if (s->flags & SHORT_SETUP)
+    pffft_destroy_setup(((short_setup_t *)s)->fft);
   pffft_destroy_setup(s->st);
   pffastconv_free(s->Mf);
   pffastconv_free(s->Hf);
@@ -231,6 +247,11 @@ void pffastconv_destroy_setup( PFFASTCONV_Setup * s )
     pffastconv_free(s->Xt);
   pffastconv_free(s);
 }
+
+
+static int apply_short_setup(short_setup_t *shortSetup,
+                             const float * RESTRICT input, int inputLen,
+                             float * RESTRICT output, int applyFlush);
 
 
 int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen, float *output_, int applyFlush)
@@ -244,21 +265,8 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
   const int inputLen = cplxFactor * cplxInputLen;
   int inpOff, procLen, numOut = 0, j, part, cplxOff;
 
-  if (s->shortPlan && s->shortState == SHORT_FILTER_RAW &&
-      inputLen >= (applyFlush ? filterLen : Nfft))
-    stage_short_filter(s);
-
-  if (applyFlush && s->shortPlan && inputLen >= filterLen &&
-      inputLen - filterLen < SHORT_MAX_OUTPUT) {
-    const int count = inputLen - filterLen + 1;
-    for (inpOff = 0; inpOff < count; inpOff += numOut) {
-      numOut = count - inpOff;
-      if (numOut > SHORT_WINDOW)
-        numOut = SHORT_WINDOW;
-      apply_short(s, X + inpOff, Y + inpOff, numOut);
-    }
-    return count;
-  }
+  if (flags & SHORT_SETUP)
+    return apply_short_setup((short_setup_t *)s, X, inputLen, Y, applyFlush);
 
   /* applyFlush != 0:
    *     inputLen - inpOff -filterLen + 1 > 0
@@ -322,9 +330,6 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
   {
     const int maxOff = applyFlush ? (inputLen -filterLen + 1) : (inputLen - Nfft + 1);
     const int numParts = (flags & PFFASTCONV_CPLX_INP_OUT) ? 2 : 1;
-    /* Keep the short filter partitions intact during full-size calls. */
-    float *forward = s->shortPlan ? s->Xt : s->Xf;
-    float *inverse = s->shortPlan ? s->Mf : s->Xf;
 
     for ( inpOff = 0; inpOff < maxOff; inpOff += numOut )
     {
@@ -350,17 +355,14 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
         }
         else
         {
-          const float *time = X + inpOff;
-          if (!s->shortPlan || procLen < Nfft || (uintptr_t)time % 16) {
-            memcpy(s->Xt, time, (size_t)procLen * sizeof(float));
-            if (procLen < Nfft)
-              memset(s->Xt + procLen, 0, (size_t)(Nfft - procLen) * sizeof(float));
-            time = s->Xt;
-          }
-          pffft_transform(s->st, time, forward, s->Mf, PFFFT_FORWARD);
+          memcpy( s->Xt, X + inpOff, (unsigned)procLen * sizeof(float) );
+          if ( procLen < Nfft )
+            memset( s->Xt + procLen, 0, (unsigned)(Nfft - procLen) * sizeof(float) );
+
+          pffft_transform(s->st, s->Xt, s->Xf, /* tmp = */ s->Mf, PFFFT_FORWARD);
         }
 
-        pffft_zconvolve(s->st, forward, s->Hf, s->Mf);
+        pffft_zconvolve(s->st, s->Xf, s->Hf, /* tmp = */ s->Mf);
 
         if ( flags & PFFASTCONV_CPLX_INP_OUT )
         {
@@ -376,8 +378,8 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
         }
         else
         {
-          pffft_transform(s->st, s->Mf, inverse, /* tmp = */ s->Xt, PFFFT_BACKWARD);
-          memcpy( Y + inpOff, inverse, (unsigned)numOut * sizeof(float) );
+          pffft_transform(s->st, s->Mf, s->Xf, /* tmp = */ s->Xt, PFFFT_BACKWARD);
+          memcpy( Y + inpOff, s->Xf, (unsigned)numOut * sizeof(float) );
         }
 
       }
@@ -387,3 +389,48 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
   }
 }
 
+static int apply_short_setup(short_setup_t *shortSetup,
+                             const float * RESTRICT input, int inputLen,
+                             float * RESTRICT output, int applyFlush)
+{
+  PFFASTCONV_Setup *s = &shortSetup->base;
+  const int filterLen = s->filterLen;
+  const int Nfft = s->Nfft;
+  int offset, count;
+
+  if (inputLen < (applyFlush ? filterLen : Nfft))
+    return 0;
+  if (shortSetup->state == SHORT_FILTER_RAW)
+    stage_short_filter(shortSetup);
+
+  if (applyFlush && inputLen - filterLen < shortSetup->maxOutput) {
+    const int total = inputLen - filterLen + 1;
+    for (offset = 0; offset < total; offset += count) {
+      count = total - offset;
+      if (count > SHORT_WINDOW)
+        count = SHORT_WINDOW;
+      apply_short(shortSetup, input + offset, output + offset, count);
+    }
+    return total;
+  }
+
+  /* The short partitions occupy Xf. Full blocks use Xt and Mf for both
+     transforms, copying the input only if it needs padding or alignment. */
+  const int maxOff = inputLen - (applyFlush ? filterLen : Nfft) + 1;
+  for (offset = 0; offset < maxOff; offset += count) {
+    const int length = inputLen - offset < Nfft ? inputLen - offset : Nfft;
+    const float *time = input + offset;
+    count = length - filterLen + 1;
+    if (length < Nfft || (uintptr_t)time % 16) {
+      memcpy(s->Xt, time, (size_t)length * sizeof(float));
+      if (length < Nfft)
+        memset(s->Xt + length, 0, (size_t)(Nfft - length) * sizeof(float));
+      time = s->Xt;
+    }
+    pffft_transform(s->st, time, s->Xt, s->Mf, PFFFT_FORWARD);
+    pffft_zconvolve(s->st, s->Xt, s->Hf, s->Mf);
+    pffft_transform(s->st, s->Mf, s->Mf, s->Xt, PFFFT_BACKWARD);
+    memcpy(output + offset, s->Mf, (size_t)count * sizeof(float));
+  }
+  return offset;
+}
