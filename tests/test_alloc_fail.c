@@ -29,18 +29,6 @@ static void test_free(void *p) {
 #include "pffft_common.c"
 #include "pffft.c"
 #include "pffastconv.c"
-#ifdef PFFFT_TEST_PARTITIONED
-static void *test_calloc(size_t n, size_t size) {
-  void *p;
-  if (++calls == fail_at) return NULL;
-  p = calloc(n, size);
-  if (p) ++live;
-  return p;
-}
-#define calloc test_calloc
-#include "pffastconv_partitioned.c"
-#undef calloc
-#endif
 #undef malloc
 #undef free
 
@@ -76,24 +64,11 @@ static void *new_conv(void) {
 }
 static void destroy_conv(void *s) { pffastconv_destroy_setup((PFFASTCONV_Setup *)s); }
 
-#ifdef PFFFT_TEST_PARTITIONED
-static void *new_partitioned(void) {
-  static const float filter[3073] = { 1 };
-  return pffastconv_partitioned_new_setup(filter, 3073, 128);
-}
-static void destroy_partitioned(void *s) {
-  pffastconv_partitioned_destroy_setup((PFFASTCONV_Partitioned *)s);
-}
-#endif
-
 int main(void) {
   int errors = 0;
   errors += test("pffft_new_setup real", new_real, destroy_pffft);
   errors += test("pffft_new_setup complex", new_complex, destroy_pffft);
   errors += test("pffastconv_new_setup", new_conv, destroy_conv);
-#ifdef PFFFT_TEST_PARTITIONED
-  errors += test("pffastconv_partitioned_new_setup", new_partitioned, destroy_partitioned);
-#endif
   printf("%s\n", errors ? "FAILED" : "passed");
   return errors ? 1 : 0;
 }

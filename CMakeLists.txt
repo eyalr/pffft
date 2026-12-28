@@ -29,11 +29,6 @@ option(PFFFT_DISABLE_WIDE "x86-64: single precision keeps its passes at 128 bits
 option(INSTALL_PFFFT      "install pffft to CMAKE_INSTALL_PREFIX?" ON)
 option(INSTALL_PFDSP      "install pfdsp to CMAKE_INSTALL_PREFIX?" OFF)
 option(INSTALL_PFFASTCONV "install pffastconv to CMAKE_INSTALL_PREFIX?" OFF)
-option(PFFFT_BUILD_PARTITIONED_CONV "build the optional streaming partitioned FIR target?" OFF)
-
-if (PFFFT_BUILD_PARTITIONED_CONV AND NOT PFFFT_USE_TYPE_FLOAT)
-  message(FATAL_ERROR "PFFFT_BUILD_PARTITIONED_CONV requires PFFFT_USE_TYPE_FLOAT")
-endif()
 
 # test options
 option(PFFFT_USE_BENCH_FFTW   "use FFTW3 from FFTW3_ROOT (see benchmarks/build_fftw.py) in fft benchmark?" OFF)
@@ -331,18 +326,6 @@ if (PFFFT_USE_TYPE_FLOAT)
   endif()
 endif()
 
-
-if (PFFFT_BUILD_PARTITIONED_CONV)
-  add_library(PFFASTCONV_PARTITIONED src/pffastconv_partitioned.c
-    include/pffft/pffastconv_partitioned.h)
-  add_library(PFFFT::PFFASTCONV_PARTITIONED ALIAS PFFASTCONV_PARTITIONED)
-  pffft_library_begin(PFFASTCONV_PARTITIONED C)
-  pffft_library_end(PFFASTCONV_PARTITIONED C PFFASTCONV_PARTITIONED_STATIC_DEFINE LINK PFFFT)
-  if (INSTALL_PFFASTCONV)
-    list(APPEND INSTALL_TARGETS PFFASTCONV_PARTITIONED)
-    list(APPEND INSTALL_HEADERS include/pffft/pffastconv_partitioned.h)
-  endif()
-endif()
 
 ######################################################
 
