@@ -12,6 +12,7 @@
 #define BLOCK_LEN 64
 
 static int test(int flags, const char *name) {
+  const int channels = (flags & PFFASTCONV_CPLX_INP_OUT) ? 2 : 1;
   float h[FILTER_LEN];
   int blockLen = BLOCK_LEN, numOut, i, k, errors = 0;
   PFFASTCONV_Setup *s;
@@ -25,9 +26,9 @@ static int test(int flags, const char *name) {
     return 1;
   }
   /* DIRECT_INP: aligned input of blockLen samples; DIRECT_OUT: aligned output of as many */
-  x = (float *)pffastconv_malloc(blockLen * sizeof(float));
-  y = (float *)pffastconv_malloc(blockLen * sizeof(float));
-  for (i = 0; i < blockLen; ++i)
+  x = (float *)pffastconv_malloc(channels * blockLen * sizeof(float));
+  y = (float *)pffastconv_malloc(channels * blockLen * sizeof(float));
+  for (i = 0; i < channels * blockLen; ++i)
     x[i] = (float)((i * 7) % 11) - 5.f;
 
   numOut = pffastconv_apply(s, x, blockLen, y, 1);
@@ -35,10 +36,10 @@ static int test(int flags, const char *name) {
     printf("%s: %d outputs, expected %d\n", name, numOut, blockLen - FILTER_LEN + 1);
     ++errors;
   }
-  for (i = 0; i < numOut; ++i) {
+  for (i = 0; i < channels * numOut; ++i) {
     double ref = 0;
     for (k = 0; k < FILTER_LEN; ++k)
-      ref += (double)x[i + k] * h[FILTER_LEN - 1 - k];
+      ref += (double)x[i + channels * k] * h[FILTER_LEN - 1 - k];
     if (fabs(y[i] - ref) > 1e-4) {
       printf("%s: y[%d] = %g, expected %g\n", name, i, y[i], ref);
       ++errors;
@@ -182,6 +183,10 @@ int main(void) {
   errors += test(PFFASTCONV_DIRECT_INP, "DIRECT_INP");
   errors += test(PFFASTCONV_DIRECT_OUT, "DIRECT_OUT");
   errors += test(PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT, "DIRECT_INP|DIRECT_OUT");
+  errors += test(PFFASTCONV_CPLX_INP_OUT, "complex, separate transforms");
+  errors += test(PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_CPLX_SINGLE_FFT, "complex, interleaved");
+  errors += test(PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_CPLX_SINGLE_FFT |
+                 PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT, "complex, direct interleaved");
   errors += test(128, "unknown flag");
   errors += test_mixed_flush(16001, 0, 0);
   errors += test_mixed_flush(16385, 0, 0);

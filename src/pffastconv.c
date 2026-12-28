@@ -100,8 +100,10 @@ static void apply_short(short_setup_t *shortSetup, const float *input, float *ou
 {
   PFFASTCONV_Setup *s = &shortSetup->base;
   float *spectrum = s->Xf;
+  const int stride = cache ? SHORT_FFT : 0;
   float *frequency = cache ? cache : s->Mf;
   float *sum = s->Mf + SHORT_FFT;
+  int previousLength = SHORT_FFT;
   int offset;
   if (shortSetup->state == SHORT_FILTER_STAGED) {
     float *partSpectrum = spectrum;
@@ -123,7 +125,12 @@ static void apply_short(short_setup_t *shortSetup, const float *input, float *ou
     if (!reuse || left < 2 * SHORT_PART) {
       const int length = (left < SHORT_PART ? left : SHORT_PART) + count - 1;
       memcpy(s->Xt, input + offset, (size_t)length * sizeof(float));
-      memset(s->Xt + length, 0, (SHORT_FFT - length) * sizeof(float));
+      /* The out-of-place FFT leaves Xt intact. The inputs in a window
+         only get shorter at the final partition, so clear each part of
+         the zero-padded tail just once. */
+      if (length < previousLength)
+        memset(s->Xt + length, 0, (size_t)(previousLength - length) * sizeof(float));
+      previousLength = length;
       pffft_transform(shortSetup->fft, s->Xt, frequency, s->Xt + SHORT_FFT, PFFFT_FORWARD);
     }
     if (offset)
@@ -131,8 +138,7 @@ static void apply_short(short_setup_t *shortSetup, const float *input, float *ou
     else
       pffft_zconvolve(shortSetup->fft, frequency, spectrum, sum);
     spectrum += SHORT_FFT;
-    if (cache)
-      frequency += SHORT_FFT;
+    frequency += stride;
   }
   pffft_transform(shortSetup->fft, sum, s->Mf, s->Xt, PFFFT_BACKWARD);
   memcpy(output, s->Mf, (size_t)count * sizeof(float));
@@ -300,56 +306,12 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
    * <=> inpOff < inputLen - Nfft + 1
    */
 
-  if ( cplxFactor == 2 )
   {
     const int maxOff = applyFlush ? (inputLen -filterLen + 1) : (inputLen - Nfft + 1);
-#if 0
-    printf( "*** inputLen %d, filterLen %d, Nfft %d => maxOff %d\n", inputLen, filterLen, Nfft, maxOff);
-#endif
-    for ( inpOff = 0; inpOff < maxOff; inpOff += numOut )
-    {
-      procLen = ( (inputLen - inpOff) >= Nfft ) ? Nfft : (inputLen - inpOff);
-      numOut = ( procLen - filterLen + 1 ) & ( ~1 );
-      if (!numOut)
-        break;
-#if 0
-      if (!inpOff)
-        printf("*** inpOff = %d, numOut = %d\n", inpOff, numOut);
-      if (inpOff + filterLen + 2 >= maxOff )
-        printf("*** inpOff = %d, inpOff + numOut = %d\n", inpOff, inpOff + numOut);
-#endif
-
-      if ( flags & PFFASTCONV_DIRECT_INP )
-      {
-        pffft_transform(s->st, X + inpOff, s->Xf, /* tmp = */ s->Mf, PFFFT_FORWARD);
-      }
-      else
-      {
-        memcpy( s->Xt, X + inpOff, (unsigned)procLen * sizeof(float) );
-        if ( procLen < Nfft )
-          memset( s->Xt + procLen, 0, (unsigned)(Nfft - procLen) * sizeof(float) );
-    
-        pffft_transform(s->st, s->Xt, s->Xf, /* tmp = */ s->Mf, PFFFT_FORWARD);
-      }
-
-      pffft_zconvolve(s->st, s->Xf, s->Hf, /* tmp = */ s->Mf);
-
-      if ( flags & PFFASTCONV_DIRECT_OUT )
-      {
-        pffft_transform(s->st, s->Mf, Y + inpOff, s->Xf, PFFFT_BACKWARD);
-      }
-      else
-      {
-        pffft_transform(s->st, s->Mf, s->Xf, /* tmp = */ s->Xt, PFFFT_BACKWARD);
-        memcpy( Y + inpOff, s->Xf, (unsigned)numOut * sizeof(float) );
-      }
-    }
-    return inpOff / cplxFactor;
-  }
-  else
-  {
-    const int maxOff = applyFlush ? (inputLen -filterLen + 1) : (inputLen - Nfft + 1);
-    const int numParts = (flags & PFFASTCONV_CPLX_INP_OUT) ? 2 : 1;
+    /* With one FFT the complex data stays interleaved. Both inputLen
+       and Nfft count floats in pairs, and filterLen is twice the tap
+       count minus one, so numOut also counts whole pairs. */
+    const int numParts = (cplxFactor == 1 && (flags & PFFASTCONV_CPLX_INP_OUT)) ? 2 : 1;
 
     for ( inpOff = 0; inpOff < maxOff; inpOff += numOut )
     {
@@ -359,7 +321,7 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
       for ( part = 0; part < numParts; ++part )  /* iterate per real/imag component */
       {
 
-        if ( flags & PFFASTCONV_CPLX_INP_OUT )
+        if ( numParts == 2 )
         {
           cplxOff = 2 * inpOff + part;
           for ( j = 0; j < procLen; ++j )
@@ -384,7 +346,7 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
 
         pffft_zconvolve(s->st, s->Xf, s->Hf, /* tmp = */ s->Mf);
 
-        if ( flags & PFFASTCONV_CPLX_INP_OUT )
+        if ( numParts == 2 )
         {
           pffft_transform(s->st, s->Mf, s->Xf, /* tmp = */ s->Xt, PFFFT_BACKWARD);
     
@@ -404,8 +366,7 @@ int pffastconv_apply(PFFASTCONV_Setup * s, const float *input_, int cplxInputLen
 
       }
     }
-
-    return inpOff;
+    return cplxFactor == 2 ? inpOff / 2 : inpOff;
   }
 }
 
