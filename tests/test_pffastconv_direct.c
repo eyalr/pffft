@@ -73,6 +73,82 @@ static int test(int flags, const char *name) {
   return errors;
 }
 
+static int test_complex_blocks(int taps, int flags) {
+  const float guard = 12345.f;
+  float h[FILTER_LEN];
+  int blockLen = 1, k, errors = 0;
+  PFFASTCONV_Setup *s;
+
+  for (k = 0; k < taps; ++k)
+    h[k] = (float)((k * 3) % 11 - 4) / 8;
+  flags |= PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_CPLX_SINGLE_FFT;
+  s = pffastconv_new_setup(h, taps, &blockLen, flags);
+  if (!s) {
+    printf("complex blocks: no setup for %d taps, flags %d\n", taps, flags);
+    return 1;
+  }
+
+  const int step = blockLen - taps + 1;
+  const int lengths[] = {taps - 1, blockLen - 1, blockLen, blockLen + 1, 2 * blockLen + 3};
+  for (k = 0; k < (int)(sizeof(lengths) / sizeof(lengths[0])); ++k) {
+    const int length = lengths[k];
+    float *src = pffastconv_malloc((size_t)(2 * length + 1) * sizeof(float));
+    float *dst = pffastconv_malloc((size_t)(2 * length + 3) * sizeof(float));
+    int i, flush;
+
+    if (!src || !dst) {
+      pffastconv_free(dst);
+      pffastconv_free(src);
+      ++errors;
+      break;
+    }
+    /* Offset each allocation by a float to exercise the unaligned path. */
+    for (i = 0; i < 2 * length; ++i)
+      src[i + 1] = (float)((i * 7) % 19 - 9) / 4;
+
+    for (flush = 0; flush <= 1; ++flush) {
+      const int expected = flush ? length - taps + 1 :
+                           length < blockLen ? 0 : ((length - blockLen) / step + 1) * step;
+      float *output = dst + 1;
+
+      for (i = 0; i < 2 * length + 3; ++i)
+        dst[i] = guard;
+      if (pffastconv_apply(s, src + 1, length, output, flush) != expected || dst[0] != guard) {
+        printf("complex blocks: output count or head guard (%d taps, length %d, flush %d)\n",
+               taps, length, flush);
+        ++errors;
+        continue;
+      }
+      for (i = 0; i < 2 * expected; ++i) {
+        double ref = 0;
+        int j;
+        for (j = 0; j < taps; ++j) {
+          const int tap = flags & PFFASTCONV_CORRELATION ? j : taps - 1 - j;
+          ref += (double)src[i + 2 * j + 1] * h[tap];
+        }
+        if (!(fabs(output[i] - ref) < 1e-4)) {
+          printf("complex blocks: %d taps, length %d, flush %d, y[%d] = %g, expected %g\n",
+                 taps, length, flush, i, output[i], ref);
+          ++errors;
+          break;
+        }
+      }
+      for (i = 2 * expected; i < 2 * length + 2; ++i) {
+        if (output[i] != guard) {
+          printf("complex blocks: write past output (%d taps, length %d, flush %d)\n",
+                 taps, length, flush);
+          ++errors;
+          break;
+        }
+      }
+    }
+    pffastconv_free(dst);
+    pffastconv_free(src);
+  }
+  pffastconv_destroy_setup(s);
+  return errors;
+}
+
 static float coefficient(int index) {
   uint32_t bits = ((uint32_t)index + 1) * UINT32_C(0x9e3779b9);
   return ((int)(bits >> 16) - 32768) * (1.0f / (32768 * 8192));
@@ -209,6 +285,9 @@ int main(void) {
   errors += test(PFFASTCONV_CPLX_INP_OUT | PFFASTCONV_CPLX_SINGLE_FFT |
                  PFFASTCONV_DIRECT_INP | PFFASTCONV_DIRECT_OUT, "complex, direct interleaved");
   errors += test(128, "unknown flag");
+  errors += test_complex_blocks(2, 0);
+  errors += test_complex_blocks(13, 0);
+  errors += test_complex_blocks(13, PFFASTCONV_CORRELATION);
   errors += test_mixed_flush(16001, 0, 0);
   errors += test_mixed_flush(16385, 0, 0);
   errors += test_mixed_flush(16386, 256, 0);

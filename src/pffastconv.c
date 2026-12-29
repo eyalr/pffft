@@ -181,7 +181,14 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
 
   *blockLen = Nfft;  /* this is in (complex) samples */
 
+  /* The baseline SSE variant is faster with the real plan at these sizes. */
+  const int useComplex = cplxFactor == 2 && simdSize > 1 &&
+                        ((Nfft != 256 && Nfft != 1024) ||
+                         strcmp(pffft_default_variant(), "SSE1") != 0);
   Nfft *= cplxFactor;
+  /* A complex transform counts pairs of floats. The scalar backend keeps
+     the real transform over the same interleaved buffer. */
+  const int transformLen = Nfft >> useComplex;
 
   /* also with PFFASTCONV_DIRECT_INP: the filter is staged in it here, and the
      inverse transforms use it as scratch */
@@ -201,7 +208,7 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
     if (tuning.split_max_real >= (size_t)Nfft * sizeof(float))
       s->flags |= SHORT_SETUP_WORK_INPUT;
   } else {
-    s->st = pffft_new_setup(Nfft, PFFFT_REAL);  /* with complex: we do 2 x fft() */
+    s->st = pffft_new_setup(transformLen, useComplex ? PFFFT_COMPLEX : PFFFT_REAL);
   }
   if (useShort) {
     short_setup_t *shortSetup = (short_setup_t *)s;
@@ -220,7 +227,7 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
   s->filterLen = filterLen;        /* filterLen == convolution length == length of impulse response */
   if ( cplxFactor == 2 )
     s->filterLen = 2 * filterLen - 1;
-  s->Nfft = Nfft;  /* FFT/block length */
+  s->Nfft = Nfft;  /* number of floats in each FFT buffer */
 
   if (cplxFactor == 1 && !(flags & PFFASTCONV_CORRELATION) && filterLen > 0) {
     /* Reversal followed by circular placement puts the first filterLen - 1
@@ -239,13 +246,11 @@ PFFASTCONV_Setup * pffastconv_new_setup( const float * filterCoeffs, int filterL
 
   pffft_transform(s->st, s->Xt, s->Hf, /* tmp = */ s->Mf, PFFFT_FORWARD);
 
-  /* perform the 1/Nfft normalization of the inverse transform in the
-     filter spectrum, so that the per-block frequency-domain
-     multiply below needs no scaling at all. this is exact, because Nfft
-     comes from pffft_next_power_of_two() and scaling by a power of two
-     commutes with rounding: (X*H)*scale == X*(H*scale). */
+  /* Normalize the inverse transform in the filter spectrum so that the
+     per-block multiplication needs no scaling. The transform length is a
+     power of two, so scaling commutes with rounding. */
   {
-    const float scale = (float)( 1.0 / Nfft );
+    const float scale = (float)(1.0 / transformLen);
     for ( i = 0; i < Nfft; ++i )
       s->Hf[i] *= scale;
   }
